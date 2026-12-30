@@ -59,9 +59,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: "ConcordBar")
         img?.isTemplate = true
         button.image = img
-        button.toolTip = supervisor.isRunning
-            ? "ConcordBar (Core PID \(supervisor.pid ?? 0))"
-            : "ConcordBar (Stopped)"
+        button.toolTip = supervisor.isRunning ? "ConcordBar：运行中" : "ConcordBar：已停止"
     }
 
     private func setupSignalHandlers() {
@@ -76,16 +74,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    // Zero background polling: refresh only when the user actually opens the menu.
+    // 仅在打开菜单时查询状态，不在后台定时轮询。
     func menuWillOpen(_ menu: NSMenu) {
         guard !isRefreshing else { return }
         isRefreshing = true
         rebuildMenu(loading: true)
 
-        let corePID = supervisor.pid
         Task { [weak self] in
             guard let self else { return }
-            let snap = await self.client.fetchSnapshot(corePID: corePID)
+            let snap = await self.client.fetchSnapshot()
             await MainActor.run {
                 self.snapshot = snap
                 self.isRefreshing = false
@@ -101,35 +98,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let coreMB = supervisor.pid.map { CoreClient.physFootprintMB(pid: $0) } ?? 0
         let totalMB = barMB + coreMB
 
-        let headerTitle: String
+        let statusTitle: String
         if !supervisor.isRunning {
-            headerTitle = "Concord 内核已停止"
+            statusTitle = "状态：已停止"
         } else if loading {
-            headerTitle = String(format: "内存 %.1f MB (Bar %.1f + Core %.1f) · 刷新中…", totalMB, barMB, coreMB)
+            statusTitle = String(format: "内存：%.1f MB · 读取中", totalMB)
+        } else if !snapshot.coreReachable {
+            statusTitle = String(format: "内存：%.1f MB · 无法连接内核", totalMB)
         } else {
-            headerTitle = String(
-                format: "内存 %.1f MB (Bar %.1f + Core %.1f) · %d 连接",
-                totalMB, barMB, coreMB, snapshot.activeConnections
-            )
+            statusTitle = String(format: "内存：%.1f MB · 连接：%d", totalMB, snapshot.activeConnections)
         }
-        let header = NSMenuItem(title: headerTitle, action: nil, keyEquivalent: "")
-        header.isEnabled = false
-        menu.addItem(header)
+        let statusItemRow = NSMenuItem(title: statusTitle, action: nil, keyEquivalent: "")
+        statusItemRow.isEnabled = false
+        menu.addItem(statusItemRow)
 
-        let portItem = NSMenuItem(
-            title: "混合端口: 127.0.0.1:\(config.mixedPort) · 控制: \(config.controllerAddress)",
-            action: nil,
-            keyEquivalent: ""
-        )
-        portItem.isEnabled = false
-        menu.addItem(portItem)
+        let portRow = NSMenuItem(title: "端口：127.0.0.1:\(config.mixedPort)", action: nil, keyEquivalent: "")
+        portRow.isEnabled = false
+        menu.addItem(portRow)
 
         menu.addItem(.separator())
 
-        // Mode submenu
-        let modeItem = NSMenuItem(title: "出站模式", action: nil, keyEquivalent: "")
+        let modeItem = NSMenuItem(title: "代理模式", action: nil, keyEquivalent: "")
         let modeMenu = NSMenu()
-        for (value, label) in [("rule", "规则 (Rule)"), ("global", "全局 (Global)"), ("direct", "直连 (Direct)")] {
+        for (value, label) in [("rule", "规则"), ("global", "全局"), ("direct", "直连")] {
             let item = NSMenuItem(title: label, action: #selector(handleSelectMode(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = value
@@ -139,24 +130,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         modeItem.submenu = modeMenu
         menu.addItem(modeItem)
 
-        // System proxy toggle
-        let serviceLabel = proxyManager.activeServiceName() ?? "未检测到"
-        let isProxyOn = proxyManager.isPointingTo(port: config.mixedPort)
+        let hasService = proxyManager.activeServiceName() != nil
+        let isProxyOn = hasService && proxyManager.isPointingTo(port: config.mixedPort)
         let proxyItem = NSMenuItem(
-            title: "系统代理 (\(serviceLabel))",
-            action: #selector(handleToggleSystemProxy),
+            title: hasService ? "系统代理" : "系统代理（无可用网络）",
+            action: hasService ? #selector(handleToggleSystemProxy) : nil,
             keyEquivalent: ""
         )
         proxyItem.target = self
         proxyItem.state = isProxyOn ? .on : .off
+        proxyItem.isEnabled = hasService
         menu.addItem(proxyItem)
 
         menu.addItem(.separator())
 
-        // Proxy groups
         if !snapshot.groups.isEmpty {
             for group in snapshot.groups {
-                let gItem = NSMenuItem(title: "\(group.name): \(group.now)", action: nil, keyEquivalent: "")
+                let gItem = NSMenuItem(title: "\(group.name)：\(group.now)", action: nil, keyEquivalent: "")
                 let gMenu = NSMenu()
                 for node in group.all {
                     let nItem = NSMenuItem(title: node, action: #selector(handleSelectNode(_:)), keyEquivalent: "")
@@ -171,28 +161,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(.separator())
         }
 
-        // Actions
-        addItem("复制代理环境变量", action: #selector(handleCopyProxyEnv))
-        addItem("清空 DNS 缓存", action: #selector(handleFlushDNS))
-        addItem("关闭全部连接", action: #selector(handleCloseConnections))
+        addItem(to: menu, title: "复制代理环境变量", action: #selector(handleCopyProxyEnv))
+        addItem(to: menu, title: "清除 DNS 缓存", action: #selector(handleFlushDNS))
+        addItem(to: menu, title: "断开全部连接", action: #selector(handleCloseConnections))
 
         menu.addItem(.separator())
 
-        // Config & core lifecycle
-        addItem("从 FlClash 同步配置并重载", action: #selector(handleSyncAndReload))
-        addItem("重载配置 (SIGHUP)", action: #selector(handleReloadSIGHUP))
-        addItem("重启内核", action: #selector(handleRestartCore))
-        addItem("打开 config.yaml", action: #selector(handleOpenConfig))
-        addItem("按需打开 FlClash 主界面", action: #selector(handleOpenFlClash))
+        let advancedItem = NSMenuItem(title: "配置与内核", action: nil, keyEquivalent: "")
+        let advancedMenu = NSMenu()
+        addItem(to: advancedMenu, title: "同步 FlClash 配置", action: #selector(handleSyncAndReload))
+        addItem(to: advancedMenu, title: "重载配置", action: #selector(handleReloadSIGHUP))
+        addItem(to: advancedMenu, title: "重启内核", action: #selector(handleRestartCore))
+        advancedMenu.addItem(.separator())
+        addItem(to: advancedMenu, title: "打开配置文件", action: #selector(handleOpenConfig))
+        addItem(to: advancedMenu, title: "打开 FlClash", action: #selector(handleOpenFlClash))
+        advancedItem.submenu = advancedMenu
+        menu.addItem(advancedItem)
 
         menu.addItem(.separator())
-        addItem("退出 ConcordBar（停止内核）", action: #selector(handleQuit), key: "q")
+        addItem(to: menu, title: "退出", action: #selector(handleQuit), key: "q")
     }
 
-    private func addItem(_ title: String, action: Selector, key: String = "") {
+    private func addItem(to targetMenu: NSMenu, title: String, action: Selector, key: String = "") {
         let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
         item.target = self
-        menu.addItem(item)
+        targetMenu.addItem(item)
     }
 
     @objc private func handleSelectMode(_ sender: NSMenuItem) {

@@ -14,8 +14,6 @@ struct CoreSnapshot {
     var activeConnections: Int = 0
     var groups: [ProxyGroupInfo] = []
     var coreReachable: Bool = false
-    var coreFootprintMB: Double = 0
-    var barFootprintMB: Double = 0
 }
 
 final class CoreClient {
@@ -59,12 +57,8 @@ final class CoreClient {
         return req
     }
 
-    func fetchSnapshot(corePID: pid_t?) async -> CoreSnapshot {
+    func fetchSnapshot() async -> CoreSnapshot {
         var snap = CoreSnapshot()
-        snap.barFootprintMB = Self.physFootprintMB(pid: getpid())
-        if let corePID, corePID > 0 {
-            snap.coreFootprintMB = Self.physFootprintMB(pid: corePID)
-        }
 
         async let cfgReq = fetchJSON(path: "/configs")
         async let proxiesReq = fetchJSON(path: "/proxies")
@@ -117,18 +111,6 @@ final class CoreClient {
             return false
         }
         return await send(path: "/proxies/\(encoded)", method: "PUT", body: body)
-    }
-
-    func testDelay(name: String, url: String = "https://www.gstatic.com/generate_204", timeoutMs: Int = 5000) async -> Int? {
-        guard let encoded = name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) else { return nil }
-        let json = await fetchJSON(
-            path: "/proxies/\(encoded)/delay",
-            query: [
-                URLQueryItem(name: "url", value: url),
-                URLQueryItem(name: "timeout", value: String(timeoutMs)),
-            ]
-        )
-        return json?["delay"] as? Int
     }
 
     func flushDNS() async -> Bool {

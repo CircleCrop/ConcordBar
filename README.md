@@ -1,48 +1,84 @@
 # ConcordBar
 
-Ultralight native macOS menu bar companion for FlClash's standalone Rust core (`FlClashCore run` / `concord run`).
+`ConcordBar` 是一个用于 macOS 菜单栏的轻量工具。它直接启动并管理 FlClash 内置的代理内核 `FlClashCore`，不常驻 FlClash 的 Flutter 界面进程。
 
-## Benchmark (Apple Silicon macOS)
+## 实测对比
 
-Measured with macOS `footprint` and `top`:
+以下数据在同一台 Apple Silicon Mac 上使用 `footprint` 和 `top` 测得。测量时 `FlClash` 和 `ConcordBar` 均处于 `direct` 模式，未接管系统代理；`Surge` 正在接管系统代理。
 
-| Setup | Resident Processes | Footprint | Peak | Threads | Graphics / IOSurface |
+| 方案 | 常驻进程 | 内存占用 | 峰值内存 | 线程数 | 图形缓冲与 IOSurface |
 | :--- | :--- | :---: | :---: | :---: | :--- |
-| **FlClash (window closed to menu bar)** | `FlClash` + `FlClashCore` | 275–280 MB | 533 MB | 71 | 82 MB graphics + 23 MB `IOSurface` |
-| **Surge Mac** | `Surge` | 80 MB | 111 MB | 9 | 416 KB `IOSurface` |
-| **ConcordBar + `FlClashCore run`** | `ConcordBar` (13 MB) + `FlClashCore` (13 MB) | **27 MB** | **28 MB** | **26** | **0 B** |
+| FlClash（已关闭主窗口） | `FlClash`、`FlClashCore` | 275–280 MB | 533 MB | 71 | 82 MB 图形缓冲 + 23 MB IOSurface |
+| Surge Mac | `Surge` | 80 MB | 111 MB | 9 | 416 KB IOSurface |
+| ConcordBar | `ConcordBar`、`FlClashCore` | 27 MB | 28 MB | 26 | 0 B |
 
-## Architecture
+## 工作方式
 
-Instead of keeping the Flutter UI resident in the background:
+- **菜单栏界面**：使用 AppKit `NSStatusItem`，设置 `LSUIElement = true`，不显示 Dock 图标，不创建后台窗口。
+- **按需查询**：后台不运行定时器，也不保持 WebSocket 连接。仅在打开菜单时查询代理模式、策略组、连接数和内存占用。
+- **HTTP 客户端**：使用 `URLSessionConfiguration.ephemeral`，关闭磁盘缓存、Cookie 和凭据缓存。
+- **独立内核**：运行 `/Applications/FlClash.app/Contents/MacOS/FlClashCore run`，并传入 `--memory-watchdog` 和 `--memory-limit 134217728`（128 MiB）。
+- **本地控制接口**：仅在 `127.0.0.1:9097` 启动 `external-controller`，并使用随机生成的 24 字节 `secret`。配置文件权限为 `0600`。
+- **配置同步**：同步时读取 FlClash 的 `config.yaml`，写入 `~/.config/concord-bar/config.yaml`，不修改 FlClash 原有文件。
+  - 将 `find-process-mode` 设为 `off`。
+  - 将 `geo-auto-update` 设为 `false`。
+  - 将 `profile.store-selected` 设为 `true`。
+  - 将 `dns.cache-max-size` 设为 `1024`。
+  - 将 `log-level` 设为 `warning`。
+  - 将外部 `rule-providers` 和 `proxy-providers` 文件复制到 `~/.config/concord-bar/providers/`，并将路径改为相对路径（因为 `FlClashCore run` 拒绝加载 `-d` 目录外的文件）。
+- **系统代理**：自动识别默认路由对应的网络服务。开启系统代理前保存原有设置，关闭代理或退出 `ConcordBar` 时恢复原有设置。
 
-- **ConcordBar** (AppKit `NSStatusItem`, `LSUIElement = true`, zero background timers/polling, `.ephemeral` `URLSession`) stays resident in the menu bar.
-- **FlClashCore** runs independently via `concord run` with `--memory-watchdog` and `--memory-limit 128 MiB`, exposing `external-controller` only on `127.0.0.1:9097` with a random 24-byte secret (`0600` permissions on `~/.config/concord-bar/config.yaml`).
-- **On-demand refresh**: status, mode, proxy groups, connections, and exact `ri_phys_footprint` are queried only when the menu opens.
-- **Sandboxed rule providers**: `concord run` rejects provider paths outside `-d`, so external provider files are relocated into `~/.config/concord-bar/providers/` as relative paths (`./providers/<file>`) on sync.
-- **Config optimizations applied on sync** (leaving FlClash's own files untouched):
-  - `find-process-mode: off`
-  - `geo-auto-update: false`
-  - `profile.store-selected: true`
-  - `dns.cache-max-size: 1024`
-  - `log-level: warning`
-- **Safe system proxy toggle**: detects the active default-route network service dynamically, saves its previous proxy settings, and restores them when disabled or when quitting.
+## 前提条件
 
-## Usage
+- macOS 13.0 或更高版本（Apple Silicon）
+- 已安装 FlClash（位于 `/Applications/FlClash.app`，需包含 `Contents/MacOS/FlClashCore`）
+- 已安装 Swift 命令行工具（`swiftc`、`codesign`）
 
-```bash
-./build.sh
-open build/ConcordBar.app
-```
+## 构建与运行
 
-Optional Login Item (`launchd`):
+1. 构建应用：
 
-```bash
-./install-launchagent.sh
-./uninstall-launchagent.sh
-```
+   ```bash
+   ./build.sh
+   ```
 
-## Notes
+   构建完成后，应用位于 `build/ConcordBar.app`。
 
-- Requires FlClash installed at `/Applications/FlClash.app` (reuses `Contents/MacOS/FlClashCore`).
-- Runtime configs, secrets, provider caches, and logs stay strictly in `~/.config/concord-bar/` and are never committed.
+2. 启动应用：
+
+   ```bash
+   open build/ConcordBar.app
+   ```
+
+   首次启动时，应用从 FlClash 同步配置并启动代理内核。
+
+3. 如需开机自动启动，运行安装脚本：
+
+   ```bash
+   ./install-launchagent.sh
+   ```
+
+   如需取消开机自动启动，运行卸载脚本：
+
+   ```bash
+   ./uninstall-launchagent.sh
+   ```
+
+## 菜单说明
+
+- **状态 / 端口**：显示 `ConcordBar` 与代理内核的总内存占用、当前连接数和本地混合端口。
+- **代理模式**：在`规则`、`全局`、`直连`之间切换。
+- **系统代理**：开启或关闭当前默认网络服务的 HTTP、HTTPS 和 SOCKS 代理。
+- **策略组**：按策略组切换当前节点。
+- **复制代理环境变量**：复制 `https_proxy`、`http_proxy`、`all_proxy` 导出命令到剪贴板。
+- **清除 DNS 缓存**：清除内核的 DNS 缓存和 Fake-IP 缓存。
+- **断开全部连接**：断开内核当前维护的所有连接。
+- **配置与内核**：同步 FlClash 配置、重载配置（发送 `SIGHUP`）、重启内核、打开配置文件、打开 FlClash。
+- **退出**：退出菜单栏工具，停止代理内核，并恢复由本工具修改的系统代理设置。
+
+## 限制
+
+- 当前版本不包含订阅编辑、节点延迟测速、连接明细列表和日志查看窗口。
+- 如需修改订阅或高级规则，请打开 FlClash 修改后，在菜单中选择`配置与内核` → `同步 FlClash 配置`。
+- 如果你的规则包含 `PROCESS-*`、`GEOIP` 或 `GEOSITE` 规则，请在同步后打开 `~/.config/concord-bar/config.yaml` 调整 `find-process-mode` 或 `geo-auto-update`。
+- 运行时配置、密钥、规则集缓存和日志仅保存在 `~/.config/concord-bar/` 中，不会被提交到 Git。
