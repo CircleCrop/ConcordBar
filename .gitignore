@@ -1,0 +1,12 @@
+# Build outputs
+build/
+*.app/
+*.dSYM/
+
+# macOS
+.DS_Store
+
+# Runtime & secrets
+*.log
+config.yaml
+providers/
