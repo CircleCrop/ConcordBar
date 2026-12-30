@@ -1,7 +1,9 @@
 import AppKit
 import Darwin
 import Foundation
+import UniformTypeIdentifiers
 
+@MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
     private let menu = NSMenu()
@@ -10,19 +12,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var client: CoreClient!
     private var config = CoreConfig()
     private var snapshot = CoreSnapshot()
-    private var isRefreshing = false
+    private var proxyStatus = SystemProxyStatus(service: nil, pointingToTargetPort: false)
+    private var isMenuOpen = false
+    private var menuGeneration = 0
+    private var isQuitting = false
     private var signalSources: [DispatchSourceSignal] = []
+    private var wakeObserver: NSObjectProtocol?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
 
-        if !ConfigManager.hasConfig() {
-            do {
-                config = try ConfigManager.syncFromFlClash()
-            } catch {
-                // Keep default config; user can sync from menu.
-            }
-        } else if let loaded = try? ConfigManager.loadConfig() {
+        if let loaded = try? ConfigManager.ensureInitialConfig() {
             config = loaded
         }
 
@@ -33,6 +33,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         setupStatusItem()
         setupSignalHandlers()
+        setupWakeObserver()
 
         supervisor.onStateChange = { [weak self] in
             self?.updateStatusIcon()
@@ -42,8 +43,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        proxyManager.restoreIfManaged()
-        supervisor.stop(synchronous: true)
+        performShutdown()
     }
 
     private func setupStatusItem() {
@@ -67,28 +67,59 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             signal(sig, SIG_IGN)
             let src = DispatchSource.makeSignalSource(signal: sig, queue: .main)
             src.setEventHandler { [weak self] in
-                self?.quitApp()
+                Task { @MainActor in
+                    self?.quitApp()
+                }
             }
             src.resume()
             signalSources.append(src)
         }
     }
 
+    private func setupWakeObserver() {
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.supervisor.ensureRunning()
+            }
+        }
+    }
+
     // 仅在打开菜单时查询状态，不在后台定时轮询。
     func menuWillOpen(_ menu: NSMenu) {
-        guard !isRefreshing else { return }
-        isRefreshing = true
+        isMenuOpen = true
+        menuGeneration &+= 1
+        let gen = menuGeneration
+
+        // 若此前因连续失败进入长退避，打开菜单时立即触发一次恢复尝试。
+        supervisor.ensureRunning()
         rebuildMenu(loading: true)
 
+        let targetPort = config.mixedPort
+        let client = self.client!
+        let proxyManager = self.proxyManager
+
         Task { [weak self] in
-            guard let self else { return }
-            let snap = await self.client.fetchSnapshot()
+            async let snapTask = client.fetchSnapshot()
+            async let proxyTask = Task.detached(priority: .userInitiated) {
+                proxyManager.queryStatus(port: targetPort)
+            }.value
+            let (snap, pStatus) = await (snapTask, proxyTask)
+
             await MainActor.run {
+                guard let self, self.isMenuOpen, self.menuGeneration == gen else { return }
                 self.snapshot = snap
-                self.isRefreshing = false
+                self.proxyStatus = pStatus
                 self.rebuildMenu(loading: false)
             }
         }
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        isMenuOpen = false
     }
 
     private func rebuildMenu(loading: Bool) {
@@ -108,9 +139,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else {
             statusTitle = String(format: "内存：%.1f MB · 连接：%d", totalMB, snapshot.activeConnections)
         }
-        let statusItemRow = NSMenuItem(title: statusTitle, action: nil, keyEquivalent: "")
-        statusItemRow.isEnabled = false
-        menu.addItem(statusItemRow)
+        let statusRow = NSMenuItem(title: statusTitle, action: nil, keyEquivalent: "")
+        statusRow.isEnabled = false
+        menu.addItem(statusRow)
 
         let portRow = NSMenuItem(title: "端口：127.0.0.1:\(config.mixedPort)", action: nil, keyEquivalent: "")
         portRow.isEnabled = false
@@ -130,15 +161,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         modeItem.submenu = modeMenu
         menu.addItem(modeItem)
 
-        let hasService = proxyManager.activeServiceName() != nil
-        let isProxyOn = hasService && proxyManager.isPointingTo(port: config.mixedPort)
+        let hasService = proxyStatus.service != nil
         let proxyItem = NSMenuItem(
-            title: hasService ? "系统代理" : "系统代理（无可用网络）",
+            title: loading && !hasService ? "系统代理（读取中）" : (hasService ? "系统代理" : "系统代理（无可用网络）"),
             action: hasService ? #selector(handleToggleSystemProxy) : nil,
             keyEquivalent: ""
         )
         proxyItem.target = self
-        proxyItem.state = isProxyOn ? .on : .off
+        proxyItem.state = proxyStatus.pointingToTargetPort ? .on : .off
         proxyItem.isEnabled = hasService
         menu.addItem(proxyItem)
 
@@ -169,12 +199,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let advancedItem = NSMenuItem(title: "配置与内核", action: nil, keyEquivalent: "")
         let advancedMenu = NSMenu()
-        addItem(to: advancedMenu, title: "同步 FlClash 配置", action: #selector(handleSyncAndReload))
+        addItem(to: advancedMenu, title: "导入配置文件", action: #selector(handleImportConfig))
+        if ConfigManager.hasFlClashConfig() {
+            addItem(to: advancedMenu, title: "同步 FlClash 配置", action: #selector(handleSyncAndReload))
+        }
         addItem(to: advancedMenu, title: "重载配置", action: #selector(handleReloadSIGHUP))
         addItem(to: advancedMenu, title: "重启内核", action: #selector(handleRestartCore))
         advancedMenu.addItem(.separator())
         addItem(to: advancedMenu, title: "打开配置文件", action: #selector(handleOpenConfig))
-        addItem(to: advancedMenu, title: "打开 FlClash", action: #selector(handleOpenFlClash))
+        if ConfigManager.hasFlClashApp() {
+            addItem(to: advancedMenu, title: "打开 FlClash", action: #selector(handleOpenFlClash))
+        }
         advancedItem.submenu = advancedMenu
         menu.addItem(advancedItem)
 
@@ -190,6 +225,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func handleSelectMode(_ sender: NSMenuItem) {
         guard let mode = sender.representedObject as? String else { return }
+        let client = self.client!
         Task {
             _ = await client.setMode(mode)
         }
@@ -197,16 +233,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func handleSelectNode(_ sender: NSMenuItem) {
         guard let pair = sender.representedObject as? [String], pair.count == 2 else { return }
+        let client = self.client!
         Task {
             _ = await client.selectProxy(group: pair[0], name: pair[1])
         }
     }
 
     @objc private func handleToggleSystemProxy() {
-        if proxyManager.isPointingTo(port: config.mixedPort) {
-            proxyManager.disable()
-        } else {
-            _ = proxyManager.enable(port: config.mixedPort)
+        let targetPort = config.mixedPort
+        let proxyManager = self.proxyManager
+        Task { [weak self] in
+            let updated = await Task.detached(priority: .userInitiated) {
+                proxyManager.toggle(port: targetPort)
+            }.value
+            await MainActor.run {
+                self?.proxyStatus = updated
+            }
         }
     }
 
@@ -219,6 +261,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func handleFlushDNS() {
+        let client = self.client!
         Task {
             _ = await client.flushDNS()
             _ = await client.flushFakeIP()
@@ -226,20 +269,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func handleCloseConnections() {
+        let client = self.client!
         Task {
             _ = await client.closeAllConnections()
         }
     }
 
+    @objc private func handleImportConfig() {
+        let panel = NSOpenPanel()
+        panel.title = "选择 Clash 配置文件"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [
+            UTType(filenameExtension: "yaml") ?? .plainText,
+            UTType(filenameExtension: "yml") ?? .plainText,
+        ]
+        NSApp.activate(ignoringOtherApps: true)
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        applyImportedConfig(from: url)
+    }
+
     @objc private func handleSyncAndReload() {
+        applyImportedConfig(from: ConfigManager.flClashConfigURL)
+    }
+
+    private func applyImportedConfig(from url: URL) {
         do {
-            config = try ConfigManager.syncFromFlClash(preserveSecret: true)
-            client.updateEndpoint(controllerAddress: config.controllerAddress, secret: config.secret)
+            config = try ConfigManager.importConfig(from: url, preserveSecret: true)
+            let updated = config
+            let client = self.client!
+            Task {
+                await client.updateEndpoint(controllerAddress: updated.controllerAddress, secret: updated.secret)
+            }
             if !supervisor.reloadConfigViaSIGHUP() {
                 supervisor.restart()
             }
         } catch {
-            // Keep existing config on error.
+            // Keep existing config if import fails.
         }
     }
 
@@ -252,7 +319,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func handleRestartCore() {
         if let loaded = try? ConfigManager.loadConfig() {
             config = loaded
-            client.updateEndpoint(controllerAddress: config.controllerAddress, secret: config.secret)
+            let updated = loaded
+            let client = self.client!
+            Task {
+                await client.updateEndpoint(controllerAddress: updated.controllerAddress, secret: updated.secret)
+            }
         }
         supervisor.restart()
     }
@@ -262,7 +333,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func handleOpenFlClash() {
-        NSWorkspace.shared.open(URL(fileURLWithPath: "/Applications/FlClash.app"))
+        NSWorkspace.shared.open(ConfigManager.flClashAppURL)
     }
 
     @objc private func handleQuit() {
@@ -270,8 +341,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func quitApp() {
+        performShutdown()
+        NSApp.terminate(nil)
+    }
+
+    private func performShutdown() {
+        guard !isQuitting else { return }
+        isQuitting = true
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+            self.wakeObserver = nil
+        }
         proxyManager.restoreIfManaged()
         supervisor.stop(synchronous: true)
-        NSApp.terminate(nil)
     }
 }

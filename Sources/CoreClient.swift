@@ -1,14 +1,14 @@
 import Darwin
 import Foundation
 
-struct ProxyGroupInfo {
+struct ProxyGroupInfo: Sendable {
     let name: String
     let type: String
     let now: String
     let all: [String]
 }
 
-struct CoreSnapshot {
+struct CoreSnapshot: Sendable {
     var mode: String = "unknown"
     var mixedPort: Int = 7890
     var activeConnections: Int = 0
@@ -16,9 +16,9 @@ struct CoreSnapshot {
     var coreReachable: Bool = false
 }
 
-final class CoreClient {
+actor CoreClient {
     private let session: URLSession
-    private var baseURL: URL
+    private var baseURL: URL?
     private var secret: String
 
     init(controllerAddress: String, secret: String) {
@@ -30,31 +30,13 @@ final class CoreClient {
         config.timeoutIntervalForResource = 5.0
         config.httpMaximumConnectionsPerHost = 4
         self.session = URLSession(configuration: config)
-        self.baseURL = URL(string: "http://\(controllerAddress)")!
+        self.baseURL = Self.makeBaseURL(from: controllerAddress)
         self.secret = secret
     }
 
     func updateEndpoint(controllerAddress: String, secret: String) {
-        if let url = URL(string: "http://\(controllerAddress)") {
-            self.baseURL = url
-        }
+        self.baseURL = Self.makeBaseURL(from: controllerAddress)
         self.secret = secret
-    }
-
-    private func makeRequest(path: String, method: String = "GET", body: Data? = nil, query: [URLQueryItem]? = nil) -> URLRequest {
-        var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)!
-        components.path = path
-        components.queryItems = query
-        var req = URLRequest(url: components.url!)
-        req.httpMethod = method
-        if !secret.isEmpty {
-            req.setValue("Bearer \(secret)", forHTTPHeaderField: "Authorization")
-        }
-        if let body {
-            req.httpBody = body
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        }
-        return req
     }
 
     func fetchSnapshot() async -> CoreSnapshot {
@@ -69,7 +51,7 @@ final class CoreClient {
         if let cfg {
             snap.coreReachable = true
             snap.mode = (cfg["mode"] as? String)?.lowercased() ?? "rule"
-            if let mp = cfg["mixed-port"] as? Int, mp > 0 {
+            if let mp = cfg["mixed-port"] as? Int, mp > 0, mp <= 65535 {
                 snap.mixedPort = mp
             }
         }
@@ -125,8 +107,27 @@ final class CoreClient {
         await send(path: "/connections", method: "DELETE")
     }
 
-    private func fetchJSON(path: String, query: [URLQueryItem]? = nil) async -> [String: Any]? {
-        let req = makeRequest(path: path, query: query)
+    private func makeRequest(path: String, method: String = "GET", body: Data? = nil) -> URLRequest? {
+        guard let baseURL,
+              var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
+            return nil
+        }
+        components.path = path
+        guard let url = components.url else { return nil }
+        var req = URLRequest(url: url)
+        req.httpMethod = method
+        if !secret.isEmpty {
+            req.setValue("Bearer \(secret)", forHTTPHeaderField: "Authorization")
+        }
+        if let body {
+            req.httpBody = body
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
+        return req
+    }
+
+    private func fetchJSON(path: String) async -> [String: Any]? {
+        guard let req = makeRequest(path: path) else { return nil }
         do {
             let (data, resp) = try await session.data(for: req)
             guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
@@ -139,7 +140,7 @@ final class CoreClient {
     }
 
     private func send(path: String, method: String, body: Data? = nil) async -> Bool {
-        let req = makeRequest(path: path, method: method, body: body)
+        guard let req = makeRequest(path: path, method: method, body: body) else { return false }
         do {
             let (_, resp) = try await session.data(for: req)
             guard let http = resp as? HTTPURLResponse else { return false }
@@ -149,8 +150,17 @@ final class CoreClient {
         }
     }
 
+    private static func makeBaseURL(from controllerAddress: String) -> URL? {
+        let trimmed = controllerAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") {
+            return URL(string: trimmed)
+        }
+        return URL(string: "http://\(trimmed)")
+    }
+
     /// Reads exact `ri_phys_footprint` matching macOS `footprint` with zero subprocess overhead.
-    static func physFootprintMB(pid: pid_t) -> Double {
+    nonisolated static func physFootprintMB(pid: pid_t) -> Double {
         var info = rusage_info_v4()
         let rc = withUnsafeMutablePointer(to: &info) { ptr -> Int32 in
             ptr.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { rptr in

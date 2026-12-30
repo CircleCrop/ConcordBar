@@ -8,5 +8,9 @@ build/
 
 # Runtime & secrets
 *.log
+*.log.1
+*.pid
+proxy-state.json
 config.yaml
 providers/
+bin/
